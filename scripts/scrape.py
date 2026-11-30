@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Récupère les séances de cinéma de Rio de Janeiro sur AdoroCinema
+"""Récupère les séances de cinéma de Rio de Janeiro et de Niterói sur AdoroCinema
 et écrit site/data/showtimes.json.
 
 Usage : python3 scripts/scrape.py [--days 7] [--limit-theaters N]
@@ -11,6 +11,7 @@ import datetime as dt
 import html
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -20,7 +21,11 @@ import urllib.parse
 import urllib.request
 
 BASE = "https://www.adorocinema.com"
-CITY_ID = "296781"  # Rio de Janeiro
+# Villes couvertes : identifiant AdoroCinema, nom, et zone imposée (None = zones de Rio)
+CITIES = [
+    ("296781", "Rio de Janeiro", None),
+    ("296761", "Niterói", "Niterói"),
+]
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "site", "data", "showtimes.json")
@@ -30,7 +35,7 @@ LB_CACHE = os.path.join(ROOT, "site", "data", "letterboxd-map.json")
 
 
 # Quartier et zone de chaque cinéma (l'adresse d'AdoroCinema ne donne pas toujours le quartier)
-ZS, CE, ZN, BJ, ZO = "Zona Sul", "Centro", "Zona Norte", "Barra e Jacarepaguá", "Zona Oeste"
+ZS, CE, ZN, BJ, ZO, NT = "Zona Sul", "Centro", "Zona Norte", "Barra e Jacarepaguá", "Zona Oeste", "Niterói"
 AREAS = {
     "UCI New York City Center": ("Barra da Tijuca", BJ),
     "Kinoplex West Shopping": ("Campo Grande", ZO),
@@ -67,6 +72,11 @@ AREAS = {
     "Centro Cultural Justiça Federal": ("Centro", CE),
     "Cineflix Center Shopping Rio": ("Jacarepaguá", BJ),
     "Cine Carioca José Wilker": ("Laranjeiras", ZS),
+    # Niterói (« Centro » de Niterói distingué de celui de Rio : le filtre se fait par quartier)
+    "Cinemark Plaza Shopping Niteroi": ("Centro (Niterói)", NT),
+    "Cine Arte UFF": ("Icaraí", NT),
+    "Planet Cinemas Itaipu Multicenter": ("Itaipu", NT),
+    "Cinema Reserva Cultural Niterói": ("São Domingos", NT),
 }
 
 
@@ -75,12 +85,18 @@ def area_of(theater):
     if name in AREAS:
         return AREAS[name]
     # sinon : dernier morceau de l'adresse avant le code postal
-    m = re.search(r"-\s*([^-\d][^-]*?)\s+\d{4,5}-?\d{0,3}\s+Rio de Janeiro", theater.get("address") or "")
-    return (m.group(1).strip(), "Autres") if m else ("Autres", "Autres")
+    city, zone = theater.get("city") or "Rio de Janeiro", theater.get("cityZone") or "Autres"
+    m = re.search(r"-\s*([^-\d][^-]*?)\s+\d{4,5}-?\d{0,3}\s+" + re.escape(city), theater.get("address") or "")
+    bairro = m.group(1).strip() if m else "Autres"
+    # un quartier homonyme d'un quartier de Rio (Centro…) garde le nom de sa ville
+    if theater.get("cityZone") and bairro in {b for b, _ in AREAS.values()} | {"Autres"}:
+        bairro = f"{bairro} ({city})"
+    return (bairro, zone)
 
 
 def get(url, tries=3):
     for i in range(tries):
+        wait = 2 * (i + 1)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "pt-BR,pt;q=0.9"})
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -90,17 +106,22 @@ def get(url, tries=3):
                 return None
             if i == tries - 1:
                 raise
+            if e.code == 429 or e.code >= 500:
+                # site saturé : on attend nettement plus (ou le délai qu'il demande)
+                retry_after = (e.headers.get("Retry-After") or "").strip()
+                wait = int(retry_after) if retry_after.isdigit() else 5 * 2 ** i
+                wait = min(wait, 60) + random.uniform(0, 2)
         except Exception:
             if i == tries - 1:
                 raise
-        time.sleep(2 * (i + 1))
+        time.sleep(wait)
 
 
-def list_theaters():
+def list_theaters(city_id):
     theaters = {}
     page = 1
     while True:
-        s = get(f"{BASE}/programacao/cinema/cidade-{CITY_ID}/?page={page}")
+        s = get(f"{BASE}/programacao/cinema/cidade-{city_id}/?page={page}")
         if not s:
             break
         found = 0
@@ -135,7 +156,7 @@ def fetch_theater_day(tid, day):
     page = 1
     while True:
         url = f"{BASE}/_/showtimes/theater-{tid}/d-{day}/" + (f"p-{page}/" if page > 1 else "")
-        s = get(url)
+        s = get(url, tries=5)
         if not s:
             break
         d = json.loads(s)
@@ -339,17 +360,13 @@ def resolve_letterboxd(film):
     return None
 
 
-def sanity_problem(data, args):
+def sanity_problem(data, old, force):
     """Raison de refuser le résultat (AdoroCinema en panne ou modifié), ou None s'il paraît normal.
-    On compare au fichier de la veille, sans compter ses séances déjà passées."""
-    if args.force or args.limit_theaters:
+    On compare au fichier précédent, sans compter ses séances déjà passées."""
+    if force:
         return None
     if not data["shows"]:
         return "aucune séance trouvée"
-    try:
-        old = json.load(open(OUT))
-    except Exception:
-        return None
     since = min(data["days"])
     old_shows = sum(1 for s in old.get("shows") or [] if s[2] >= since)
     old_th = len(old.get("theaters") or {})
@@ -360,47 +377,106 @@ def sanity_problem(data, args):
     return None
 
 
+def add_results(results, tid, films, shows):
+    """Ajoute les séances d'un cinéma pour un jour. Une séance ou un film mal formé
+    est ignoré (et compté) au lieu de faire échouer tout le passage."""
+    bad = 0
+    for r in results or []:
+        m = r.get("movie") if isinstance(r, dict) else None
+        if not m or not m.get("internalId"):
+            bad += 1
+            continue
+        fid = str(m["internalId"])
+        try:
+            if fid not in films:
+                films[fid] = movie_info(m)
+        except Exception:
+            bad += 1
+            continue
+        for key, lst in (r.get("showtimes") or {}).items():
+            for st in lst or []:
+                try:
+                    starts = st.get("startsAt") or ""
+                    if len(starts) < 16:
+                        bad += 1
+                        continue
+                    tags = st.get("tags") or []
+                    extra = [p for p in (st.get("projection") or []) if p and p != "DIGITAL"]
+                    if any("3D" in t for t in tags if t):
+                        extra.append("3D")
+                    shows.append([fid, tid, starts[:16], version_of(key, m), sorted(set(extra)), ingresso_session(st)])
+                except Exception:
+                    bad += 1
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=7)
     ap.add_argument("--limit-theaters", type=int, default=0)
     ap.add_argument("--force", action="store_true", help="enregistrer même si le résultat paraît anormal")
     args = ap.parse_args()
+    try:
+        old = json.load(open(OUT))
+    except Exception:
+        old = {}
 
     today = dt.datetime.now(dt.timezone(dt.timedelta(hours=-3))).date()  # heure de Rio
     days = [(today + dt.timedelta(days=i)).isoformat() for i in range(args.days)]
 
-    theaters = list_theaters()
-    for t in theaters.values():
-        t["bairro"], t["zone"] = area_of(t)
+    theaters = {}
+    for city_id, city, zone in CITIES:
+        found = list_theaters(city_id)
+        print(f"{city} : {len(found)} cinémas")
+        for tid, t in found.items():
+            if tid in theaters:
+                continue
+            t["city"] = city
+            if zone:
+                t["cityZone"] = zone
+            t["bairro"], t["zone"] = area_of(t)
+            t.pop("cityZone", None)
+            theaters[tid] = t
     print(f"{len(theaters)} cinémas trouvés")
     tids = list(theaters)[: args.limit_theaters or None]
 
-    films, shows = {}, []
+    films, shows, bad = {}, [], 0
     jobs = [(t, d) for t in tids for d in days]
-    with cf.ThreadPoolExecutor(max_workers=6) as ex:
+    # 1er passage à 3 requêtes en parallèle (AdoroCinema répond « 429 » au-delà),
+    # puis on reprend un par un, après une pause, ce qui a échoué
+    failed = []
+    with cf.ThreadPoolExecutor(max_workers=3) as ex:
         futs = {ex.submit(fetch_theater_day, t, d): (t, d) for t, d in jobs}
         for f in cf.as_completed(futs):
             tid, day = futs[f]
             try:
-                results = f.result()
+                bad += add_results(f.result(), tid, films, shows)
             except Exception as e:
+                failed.append((tid, day))
                 print(f"  échec {tid} {day}: {e}")
-                continue
-            for r in results:
-                m = r.get("movie")
-                if not m:
-                    continue
-                fid = str(m["internalId"])
-                if fid not in films:
-                    films[fid] = movie_info(m)
-                for key, lst in (r.get("showtimes") or {}).items():
-                    for st in lst or []:
-                        tags = st.get("tags") or []
-                        extra = [p for p in (st.get("projection") or []) if p not in ("DIGITAL",)]
-                        if any("3D" in t for t in tags):
-                            extra.append("3D")
-                        shows.append([fid, tid, st["startsAt"][:16], version_of(key, m), sorted(set(extra)), ingresso_session(st)])
+    if failed:
+        print(f"{len(failed)} requêtes en échec, nouvel essai dans 30 s")
+        time.sleep(30)
+        still = []
+        for tid, day in failed:
+            try:
+                bad += add_results(fetch_theater_day(tid, day), tid, films, shows)
+            except Exception as e:
+                still.append((tid, day))
+                print(f"  échec définitif {tid} {day}: {e}")
+            time.sleep(1)
+        failed = still
+    # ce qui échoue encore : on garde les séances du passage précédent pour ce cinéma et ce jour
+    if failed:
+        lost = set(failed)
+        kept = [s for s in old.get("shows") or [] if (s[1], s[2][:10]) in lost]
+        for s in kept:
+            if s[0] not in films and s[0] in (old.get("films") or {}):
+                films[s[0]] = old["films"][s[0]]
+        shows.extend(s for s in kept if s[0] in films)
+        print(f"{len(failed)} cinéma-jours repris du passage précédent ({len(kept)} séances)")
+    if bad:
+        print(f"{bad} séances sans film ou mal formées ignorées")
 
     # Correspondance Letterboxd, en cache d'une exécution à l'autre
     try:
@@ -449,6 +525,11 @@ def main():
     with open(FR_CACHE, "w") as fh:
         json.dump(fr_cache, fh, ensure_ascii=False, indent=0, sort_keys=True)
 
+    if old.get("theaters"):
+        for tid in {s[1] for s in shows} - set(theaters):
+            if tid in old["theaters"]:
+                theaters[tid] = old["theaters"][tid]
+                tids.append(tid)
     used = {s[1] for s in shows}
     shows.sort(key=lambda s: (s[2], s[1]))
     data = {
@@ -458,7 +539,7 @@ def main():
         "films": films,
         "shows": shows,
     }
-    problem = sanity_problem(data, args)
+    problem = sanity_problem(data, old, args.force or bool(args.limit_theaters))
     if problem:
         print(f"ERREUR : {problem}. Séances non enregistrées (relancer avec --force si c'est normal).")
         sys.exit(1)
