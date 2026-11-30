@@ -11,7 +11,9 @@ import datetime as dt
 import html
 import json
 import os
+import random
 import re
+import sys
 import time
 import unicodedata
 import urllib.error
@@ -80,6 +82,7 @@ def area_of(theater):
 
 def get(url, tries=3):
     for i in range(tries):
+        wait = 2 * (i + 1)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "pt-BR,pt;q=0.9"})
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -89,10 +92,15 @@ def get(url, tries=3):
                 return None
             if i == tries - 1:
                 raise
+            if e.code == 429 or e.code >= 500:
+                # site saturé : on attend nettement plus (ou le délai qu'il demande)
+                retry_after = (e.headers.get("Retry-After") or "").strip()
+                wait = int(retry_after) if retry_after.isdigit() else 5 * 2 ** i
+                wait = min(wait, 60) + random.uniform(0, 2)
         except Exception:
             if i == tries - 1:
                 raise
-        time.sleep(2 * (i + 1))
+        time.sleep(wait)
 
 
 def list_theaters():
@@ -134,7 +142,7 @@ def fetch_theater_day(tid, day):
     page = 1
     while True:
         url = f"{BASE}/_/showtimes/theater-{tid}/d-{day}/" + (f"p-{page}/" if page > 1 else "")
-        s = get(url)
+        s = get(url, tries=5)
         if not s:
             break
         d = json.loads(s)
@@ -338,11 +346,66 @@ def resolve_letterboxd(film):
     return None
 
 
+def sanity_problem(data, old, force):
+    """Raison de refuser le résultat (AdoroCinema en panne ou modifié), ou None s'il paraît normal.
+    On compare au fichier précédent, sans compter ses séances déjà passées."""
+    if force:
+        return None
+    if not data["shows"]:
+        return "aucune séance trouvée"
+    since = min(data["days"])
+    old_shows = sum(1 for s in old.get("shows") or [] if s[2] >= since)
+    old_th = len(old.get("theaters") or {})
+    if old_shows >= 200 and len(data["shows"]) < old_shows / 2:
+        return f"{len(data['shows'])} séances contre {old_shows} au dernier passage"
+    if old_th >= 10 and len(data["theaters"]) < old_th / 2:
+        return f"{len(data['theaters'])} cinémas contre {old_th} au dernier passage"
+    return None
+
+
+def add_results(results, tid, films, shows):
+    """Ajoute les séances d'un cinéma pour un jour. Une séance ou un film mal formé
+    est ignoré (et compté) au lieu de faire échouer tout le passage."""
+    bad = 0
+    for r in results or []:
+        m = r.get("movie") if isinstance(r, dict) else None
+        if not m or not m.get("internalId"):
+            bad += 1
+            continue
+        fid = str(m["internalId"])
+        try:
+            if fid not in films:
+                films[fid] = movie_info(m)
+        except Exception:
+            bad += 1
+            continue
+        for key, lst in (r.get("showtimes") or {}).items():
+            for st in lst or []:
+                try:
+                    starts = st.get("startsAt") or ""
+                    if len(starts) < 16:
+                        bad += 1
+                        continue
+                    tags = st.get("tags") or []
+                    extra = [p for p in (st.get("projection") or []) if p and p != "DIGITAL"]
+                    if any("3D" in t for t in tags if t):
+                        extra.append("3D")
+                    shows.append([fid, tid, starts[:16], version_of(key, m), sorted(set(extra)), ingresso_session(st)])
+                except Exception:
+                    bad += 1
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=7)
     ap.add_argument("--limit-theaters", type=int, default=0)
+    ap.add_argument("--force", action="store_true", help="enregistrer même si le résultat paraît anormal")
     args = ap.parse_args()
+    try:
+        old = json.load(open(OUT))
+    except Exception:
+        old = {}
 
     today = dt.datetime.now(dt.timezone(dt.timedelta(hours=-3))).date()  # heure de Rio
     days = [(today + dt.timedelta(days=i)).isoformat() for i in range(args.days)]
@@ -353,31 +416,43 @@ def main():
     print(f"{len(theaters)} cinémas trouvés")
     tids = list(theaters)[: args.limit_theaters or None]
 
-    films, shows = {}, []
+    films, shows, bad = {}, [], 0
     jobs = [(t, d) for t in tids for d in days]
-    with cf.ThreadPoolExecutor(max_workers=6) as ex:
+    # 1er passage à 3 requêtes en parallèle (AdoroCinema répond « 429 » au-delà),
+    # puis on reprend un par un, après une pause, ce qui a échoué
+    failed = []
+    with cf.ThreadPoolExecutor(max_workers=3) as ex:
         futs = {ex.submit(fetch_theater_day, t, d): (t, d) for t, d in jobs}
         for f in cf.as_completed(futs):
             tid, day = futs[f]
             try:
-                results = f.result()
+                bad += add_results(f.result(), tid, films, shows)
             except Exception as e:
+                failed.append((tid, day))
                 print(f"  échec {tid} {day}: {e}")
-                continue
-            for r in results:
-                m = r.get("movie")
-                if not m:
-                    continue
-                fid = str(m["internalId"])
-                if fid not in films:
-                    films[fid] = movie_info(m)
-                for key, lst in (r.get("showtimes") or {}).items():
-                    for st in lst or []:
-                        tags = st.get("tags") or []
-                        extra = [p for p in (st.get("projection") or []) if p and p != "DIGITAL"]
-                        if any("3D" in t for t in tags if t):
-                            extra.append("3D")
-                        shows.append([fid, tid, st["startsAt"][:16], version_of(key, m), sorted(set(extra)), ingresso_session(st)])
+    if failed:
+        print(f"{len(failed)} requêtes en échec, nouvel essai dans 30 s")
+        time.sleep(30)
+        still = []
+        for tid, day in failed:
+            try:
+                bad += add_results(fetch_theater_day(tid, day), tid, films, shows)
+            except Exception as e:
+                still.append((tid, day))
+                print(f"  échec définitif {tid} {day}: {e}")
+            time.sleep(1)
+        failed = still
+    # ce qui échoue encore : on garde les séances du passage précédent pour ce cinéma et ce jour
+    if failed:
+        lost = set(failed)
+        kept = [s for s in old.get("shows") or [] if (s[1], s[2][:10]) in lost]
+        for s in kept:
+            if s[0] not in films and s[0] in (old.get("films") or {}):
+                films[s[0]] = old["films"][s[0]]
+        shows.extend(s for s in kept if s[0] in films)
+        print(f"{len(failed)} cinéma-jours repris du passage précédent ({len(kept)} séances)")
+    if bad:
+        print(f"{bad} séances sans film ou mal formées ignorées")
 
     # Correspondance Letterboxd, en cache d'une exécution à l'autre
     try:
@@ -426,6 +501,11 @@ def main():
     with open(FR_CACHE, "w") as fh:
         json.dump(fr_cache, fh, ensure_ascii=False, indent=0, sort_keys=True)
 
+    if old.get("theaters"):
+        for tid in {s[1] for s in shows} - set(theaters):
+            if tid in old["theaters"]:
+                theaters[tid] = old["theaters"][tid]
+                tids.append(tid)
     used = {s[1] for s in shows}
     shows.sort(key=lambda s: (s[2], s[1]))
     data = {
@@ -435,6 +515,10 @@ def main():
         "films": films,
         "shows": shows,
     }
+    problem = sanity_problem(data, old, args.force or bool(args.limit_theaters))
+    if problem:
+        print(f"ERREUR : {problem}. Séances non enregistrées (relancer avec --force si c'est normal).")
+        sys.exit(1)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w") as fh:
         json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
